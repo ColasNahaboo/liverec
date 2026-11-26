@@ -42,7 +42,8 @@ fi
 
 # Abbrevs
 case "$url" in
-fi) url=https://www.dailymotion.com/video/x17qw0a
+dmfi|fi) url=https://www.dailymotion.com/video/x17qw0a;;
+ytfi) url=https://www.youtube.com/watch?v=AL9R3GSsfEI;;
 esac
 
 start=$(date +%s)

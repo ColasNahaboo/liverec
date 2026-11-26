@@ -87,3 +87,31 @@ Tested on 25 November 2026 with yt-dlp 2026.10.26 and ffmpeg 8.0.1.
   from 64 to 128 kbps.
 - The latest yt-dlp at the time was 2026.11.23. Updating is safe but was not
   required for this fix.
+
+## liverec (Go) — the reliable recorder
+
+`liverec` records these split-track live streams with **one ffmpeg process
+per segment** (two HLS inputs muxed by PTS), which avoids the desync that
+yt-dlp's independent-track downloader introduces. It resolves URLs with
+yt-dlp, rotates hourly, restarts on stalls, validates each segment's A/V
+offset with ffprobe, and can fail over to a backup URL.
+
+```bash
+go build -o liverec .
+./liverec -mode master -failover fi 2h /0/FranceInter/show.mp4.ts ytfi
+./liverec -mode tracks -height 1080 1h show.ts fi
+```
+
+- `-mode master` (default): fetches the master playlist, pins the chosen
+  variant (≤ `-height`, default 720) and the best audio rendition to a local
+  file, and lets ffmpeg's HLS demuxer keep the tracks aligned.
+- `-mode tracks`: gives ffmpeg the two media-playlist URLs directly with
+  `-copyts -start_at_zero`.
+- Flags must come before DURATION. `fi` / `ytfi` are the France Inter
+  presets (dailymotion / youtube).
+- Output is MPEG-TS (`name-YYYYMMDD-HHMMSS.ts`), crash-safe; remux to mp4
+  afterwards: `ffmpeg -i show-….ts -c copy -movflags +faststart show.mp4`.
+- Logs: `/tmp/liverec-logs/liverec.log`.
+
+Tested 2026-11-26 on both France Inter streams: 720p60 + 130 kbps AAC,
+A/V start offset ≤ 50 ms, no drift over 5-minute runs.
