@@ -1,0 +1,126 @@
+#!/bin/bash
+USAGE="USAGE: youtube-dl-live [format] DURATION Filename URL
+URLs abbrevs:
+    fi: France Inter on dailymotion
+duration: 23m 2h ... format of timeout
+DURATION is a floating point number with an optional suffix: 's' for
+    seconds  (the  default),  'm'  for minutes, 'h' for hours or 'd' for days.
+Default format is bv*+ba/b (best video + best audio, merged by ffmpeg)
+    Live streams no longer offer a single combined 'best' format.
+if only URL is given (youtube-dl-live URL), only lists formats
+WARNING: escape % in crontabs"
+
+# Needs curl, yt-dlp and ffmpeg
+# Use youtube-dl-update in crontab to auto-update it if yours is too old
+# Runs a curl to get the cookies, then feed them to yt-dlp
+# in case of errors before the expected end, restart a capture for the remaining
+
+err() { errm "$*"; exit 1; }
+errm() { echo "$*"|mail -s $progname $admin;}
+
+admin=root
+progname=youtube-dl-live
+kps=30                          # expect minimal kps for a successful capture
+log=/tmp/$progname.log
+listformats=false
+format='bv*+ba/b'
+[[ $# == 4 ]] && { format="$1"; shift; }
+if [[ $# == 1 ]]; then
+    listformats=true
+    duration_s=60
+    file=/dev/null
+    url="$1"
+elif [[ $# == 3 ]]; then
+    duration_s="$1"
+    file="$2"
+    url="$3"
+else
+    echo "$USAGE" >&2
+    exit 1
+fi
+[[ $file =~ [.] ]] || file="$file.ts"
+
+# Abbrevs
+case "$url" in
+fi) url=https://www.dailymotion.com/video/x17qw0a
+esac
+
+start=$(date +%s)
+now=$start
+N=0
+[[ $duration_s =~ ^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+)?s?$ ]] || { echo "Bad duration: $duration_s"; exit 1; }
+d="${BASH_REMATCH[1]//d/}"
+h="${BASH_REMATCH[2]//h/}"
+m="${BASH_REMATCH[3]//m/}"
+s="${BASH_REMATCH[4]}"
+((delta = (860060 * ${d:-0}) + (3600 * ${h:-0}) + (60 * ${m:-0}) + ${s:-0}))
+((end=start+delta))
+duration=$delta
+
+echo >>$log
+echo "STARTED $(date +'%Y-%m-%d %T') $duration $file $url" >>$log
+
+useragent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.0.0 Safari/537.36"
+referer="https://www.dailymotion.com/" # only needed for dailymotion
+[[ $url =~ ^([[:alnum:]]+://[^/]+/) ]] && referer="${BASH_REMATCH[1]}"
+
+# get cookies (only the secure:TRUE ones)
+TMP_COOKIES=$(mktemp)
+curl -s -L -o /dev/null -A "$useragent" -c "$TMP_COOKIES" "$url"
+
+if $listformats; then
+    yt-dlp -4 \
+        --cookies "$TMP_COOKIES" \
+        --add-header "User-Agent:$useragent" \
+        --add-header "Referer:$referer" \
+        --no-live-from-start --no-check-certificate \
+        -F \
+        --quiet --no-warnings \
+        "$url"
+    exit 0
+fi
+
+radix="${file%.*}"
+ext="${file##*.}"
+# yt-dlp's ffmpeg downloader writes MPEG-TS when merging live streams;
+# force a normal faststart MP4 when the target name ends in .mp4
+# (aac_adtstoasc is needed for YouTube's ADTS audio, harmless elsewhere)
+mp4args=()
+[[ $ext == mp4 ]] && mp4args=(--downloader-args "ffmpeg:-f mp4 -movflags +faststart -bsf:a aac_adtstoasc")
+while true; do
+    rm -f "$file"
+    started=$(date +%s)
+
+    timeout -s SIGINT $duration yt-dlp -4 \
+                     --cookies "$TMP_COOKIES" \
+                     --add-header "User-Agent:$useragent" \
+                     --add-header "Referer:$referer" \
+                     --no-live-from-start --no-check-certificate \
+                     "${mp4args[@]}" \
+                     -f "$format" \
+                     --quiet --no-warnings \
+                     "$url" \
+                     -o "$file" </dev/null >>$log 2>&1
+    
+    ((recorded_time = $(date +%s) - started))
+    ((expected_minsize = recorded_time * 1024 * kps))
+    [ -e "$file" ] && size=$(stat -c %s "$file") || size=0
+   if ((size <= expected_minsize)); then
+	rm -f "$file"
+	sleep 5
+    else
+	((N++))
+	echo "RECORDED $(date +'%Y-%m-%d %T') $file" >>$log
+    fi
+    now=$(date +%s)
+    ((duration=end-now))
+    if ((duration > 10)); then
+	file="$radix-next$N.$ext"
+	sleep 1
+    else break
+    fi
+done
+
+rm -f "$TMP_JSON" "$TMP_COOKIES"
+
+echo "ENDED $(date +'%Y-%m-%d %T') $file" >>$log
