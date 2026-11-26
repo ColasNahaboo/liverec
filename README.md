@@ -98,20 +98,26 @@ offset with ffprobe, and can fail over to a backup URL.
 
 ```bash
 go build -o liverec .
-./liverec -mode master -failover fi 2h /0/FranceInter/show.mp4.ts ytfi
-./liverec -mode tracks -height 1080 1h show.ts fi
+./liverec -mode master -failover dmfi 2h /0/FranceInter/show.mp4 fi
+./liverec -mode tracks -height 1080 1h show.ts dmfi
 ```
 
-- `-mode master` (default): fetches the master playlist, pins the chosen
-  variant (≤ `-height`, default 720) and the best audio rendition to a local
-  file, and lets ffmpeg's HLS demuxer keep the tracks aligned.
+- `-mode master` (default, recommended): fetches the master playlist, pins
+  the chosen variant (≤ `-height`, default 720) and the best audio rendition
+  to a local file, and lets ffmpeg's HLS demuxer keep the tracks aligned.
+  In 1-hour tests, tracks mode on Dailymotion once froze the video while the
+  audio continued; master mode had no failure.
 - `-mode tracks`: gives ffmpeg the two media-playlist URLs directly with
   `-copyts -start_at_zero`.
-- Flags must come before DURATION. `fi` / `ytfi` are the France Inter
-  presets (dailymotion / youtube).
-- Output is MPEG-TS (`name-YYYYMMDD-HHMMSS.ts`), crash-safe; remux to mp4
-  afterwards: `ffmpeg -i show-….ts -c copy -movflags +faststart show.mp4`.
+- Flags must come before DURATION. Presets: `dmfi` (dailymotion France
+  Inter), `fi` or `ytfi` (youtube France Inter).
+- Output `.ts`: crash-safe MPEG-TS segments (`name-YYYYMMDD-HHMMSS.ts`).
+  Output `.mp4`: segments are captured as `.ts`, then concatenated into one
+  faststart MP4 and the `.ts` removed.
+- Silent by default (progress only in the log); `-v` also prints to stderr.
+- The stall watchdog watches video frames, so a frozen video with running
+  audio triggers a restart.
 - Logs: `/tmp/liverec-logs/liverec.log`.
 
 Tested 2026-11-26 on both France Inter streams: 720p60 + 130 kbps AAC,
-A/V start offset ≤ 50 ms, no drift over 5-minute runs.
+A/V start offset ≤ 50 ms; four 1-hour runs (2 modes × 2 sites).

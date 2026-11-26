@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -19,16 +20,16 @@ import (
 )
 
 const (
-	presetFI  = "https://www.dailymotion.com/video/x17qw0a"
-	presetYTF = "https://www.youtube.com/watch?v=AL9R3GSsfEI"
+	presetDMFI = "https://www.dailymotion.com/video/x17qw0a"
+	presetYTFI = "https://www.youtube.com/watch?v=AL9R3GSsfEI"
 )
 
 func expandPreset(url string) string {
 	switch url {
-	case "fi":
-		return presetFI
-	case "ytfi":
-		return presetYTF
+	case "dmfi":
+		return presetDMFI
+	case "fi", "ytfi":
+		return presetYTFI
 	}
 	return url
 }
@@ -37,15 +38,17 @@ func main() {
 	mode := flag.String("mode", "master", "master (pinned master playlist) or tracks (two media playlists)")
 	height := flag.Int("height", 720, "max video rows (0 = no limit)")
 	segment := flag.Duration("segment", time.Hour, "restart ffmpeg (and re-resolve) every segment")
-	stall := flag.Duration("stall", 30*time.Second, "kill ffmpeg when output stalls this long")
+	stall := flag.Duration("stall", 30*time.Second, "kill ffmpeg when video frames stall this long")
 	failover := flag.String("failover", "", "backup URL when the primary keeps failing")
+	verbose := flag.Bool("v", false, "log progress to stderr (always logged to the log file)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, `USAGE: liverec [flags] DURATION FILE URL
 (all flags must come before DURATION)
 
 DURATION  30s, 23m, 2h, 1d ...
-FILE      output .ts base name; segments get -YYYYMMDD-HHMMSS suffixes
-URL       live URL, or: fi (dailymotion France Inter), ytfi (youtube France Inter)
+FILE      .ts base name (segments keep -YYYYMMDD-HHMMSS suffixes) or .mp4
+          (segments are captured as .ts, then concatenated into the mp4)
+URL       live URL, or: dmfi (dailymotion France Inter), fi or ytfi (youtube)
 
 flags:
 `)
@@ -64,8 +67,9 @@ flags:
 	if !strings.Contains(filepath.Base(base), ".") {
 		base += ".ts"
 	}
-	if !strings.HasSuffix(base, ".ts") {
-		log.Fatalf("liverec: output must be .ts (remux afterwards); got %s", base)
+	mp4 := strings.HasSuffix(base, ".mp4")
+	if !mp4 && !strings.HasSuffix(base, ".ts") {
+		log.Fatalf("liverec: output must be .ts or .mp4; got %s", base)
 	}
 	url := expandPreset(flag.Arg(2))
 	*failover = expandPreset(*failover)
@@ -83,22 +87,57 @@ flags:
 		log.Fatalf("liverec: log: %v", err)
 	}
 	defer logf.Close()
-	log.SetOutput(io.MultiWriter(os.Stderr, logf))
+	if *verbose {
+		log.SetOutput(io.MultiWriter(os.Stderr, logf))
+	} else {
+		log.SetOutput(logf)
+	}
 	log.SetFlags(0)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, url, *failover, *mode, *height, base, total, *segment, *stall, logf); err != nil && !errors.Is(err, context.Canceled) {
+	segments, err := run(ctx, url, *failover, *mode, *height, base, total, *segment, *stall, logf)
+	if mp4 && len(segments) > 0 {
+		if err := remuxMP4(segments, base); err != nil {
+			log.Printf("REMUX failed: %v (segments kept)", err)
+		}
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("liverec: %v", err)
 	}
 }
 
-func run(ctx context.Context, url, failover, mode string, height int, base string, total, segment, stall time.Duration, logw io.Writer) error {
+// remuxMP4 concatenates the .ts segments into a single faststart mp4 and
+// removes them on success.
+func remuxMP4(segments []string, out string) error {
+	list, err := os.CreateTemp("", "liverec-concat-*.txt")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(list.Name())
+	for _, s := range segments {
+		fmt.Fprintf(list, "file '%s'\n", filepath.Clean(s))
+	}
+	list.Close()
+	if err := exec.Command("ffmpeg", "-hide_banner", "-y",
+		"-f", "concat", "-safe", "0", "-i", list.Name(),
+		"-c", "copy", "-movflags", "+faststart", out).Run(); err != nil {
+		return err
+	}
+	for _, s := range segments {
+		os.Remove(s)
+	}
+	log.Printf("REMUX %d segment(s) -> %s", len(segments), out)
+	return nil
+}
+
+func run(ctx context.Context, url, failover, mode string, height int, base string, total, segment, stall time.Duration, logw io.Writer) ([]string, error) {
 	radix, ok := strings.CutSuffix(base, ".ts")
 	if !ok {
-		radix = base
+		radix, _ = strings.CutSuffix(base, ".mp4")
 	}
+	var segments []string
 	deadline := time.Now().Add(total)
 	sources := []string{url}
 	if failover != "" {
@@ -118,7 +157,7 @@ func run(ctx context.Context, url, failover, mode string, height int, base strin
 				log.Printf("FAILOVER -> %s", sources[current])
 			}
 			if !sleepCtx(ctx, 5*time.Second) {
-				return ctx.Err()
+				return segments, ctx.Err()
 			}
 			continue
 		}
@@ -143,12 +182,13 @@ func run(ctx context.Context, url, failover, mode string, height int, base strin
 				log.Printf("FAILOVER -> %s", sources[current])
 			}
 			if !sleepCtx(ctx, 5*time.Second) {
-				return ctx.Err()
+				return segments, ctx.Err()
 			}
 			continue
 		}
 		validateSegment(path, 250*time.Millisecond)
 		log.Printf("SEGMENT %s done, %.0fs recorded", path, rec.Seconds())
+		segments = append(segments, path)
 		if consecFails >= 2 && len(sources) > 1 {
 			current = (current + 1) % len(sources)
 			consecFails = 0
@@ -156,7 +196,7 @@ func run(ctx context.Context, url, failover, mode string, height int, base strin
 		}
 	}
 	log.Printf("ENDED %s", time.Now().Format(time.RFC3339))
-	return ctx.Err()
+	return segments, ctx.Err()
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

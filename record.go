@@ -46,18 +46,29 @@ func recordSegment(ctx context.Context, src *Source, mode, path string, maxDur, 
 	}
 	cmd.Stderr = logw
 
-	lastOutUS := make(chan int64, 1024)
+	type progress struct {
+		outUS int64
+		frame int64
+	}
+	lastProg := make(chan progress, 1024)
 	go func() {
-		defer close(lastOutUS)
+		defer close(lastProg)
+		var p progress
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
-			if v, ok := strings.CutPrefix(sc.Text(), "out_time_us="); ok {
-				if us, err := strconv.ParseInt(v, 10, 64); err == nil {
-					select {
-					case lastOutUS <- us:
-					default:
-					}
+			line := sc.Text()
+			if v, ok := strings.CutPrefix(line, "out_time_us="); ok {
+				if us, err := strconv.ParseInt(v, 10, 64); err == nil && us > p.outUS {
+					p.outUS = us
 				}
+			} else if v, ok := strings.CutPrefix(line, "frame="); ok {
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > p.frame {
+					p.frame = n
+				}
+			}
+			select {
+			case lastProg <- p:
+			default:
 			}
 		}
 	}()
@@ -69,7 +80,7 @@ func recordSegment(ctx context.Context, src *Source, mode, path string, maxDur, 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 
-	var outUS int64
+	var p progress
 	lastAdvance := time.Now()
 
 	watch := time.NewTicker(5 * time.Second)
@@ -91,23 +102,26 @@ func recordSegment(ctx context.Context, src *Source, mode, path string, maxDur, 
 				cmd.Process.Signal(os.Interrupt)
 			}
 		case <-watch.C:
+			// Stall on video frames, not out_time: with two inputs the audio
+			// can keep advancing out_time while the video has frozen.
 			if time.Since(lastAdvance) > stall {
 				stopped = "stalled"
 				cmd.Process.Kill()
 			}
-		case us := <-lastOutUS:
-			if us > outUS {
-				outUS = us
+		case np := <-lastProg:
+			if np.frame > p.frame {
 				lastAdvance = time.Now()
 			}
+			if np.frame > p.frame || np.outUS > p.outUS {
+				p = np
+			}
 		case err := <-exited:
-			<-lastOutUS // drain remaining progress lines
-			for us := range lastOutUS {
-				if us > outUS {
-					outUS = us
+			for np := range lastProg {
+				if np.outUS > p.outUS {
+					p = np
 				}
 			}
-			rec := time.Duration(outUS) * time.Microsecond
+			rec := time.Duration(p.outUS) * time.Microsecond
 			if stopped == "" {
 				return rec, fmt.Errorf("ffmpeg exited early: %v", err)
 			}
