@@ -45,5 +45,11 @@ tracks independently (what `yt-dlp -f bv*+ba` does) lets them drift apart on
 long captures. Giving both HLS playlists to a single ffmpeg process keeps
 them aligned. See `legacy/README.md` for the bash script this replaces.
 
-Tested 2026-11-26 on both France Inter streams: 720p60 + 130 kbps AAC,
-A/V start offset ≤ 50 ms; four 1-hour runs (2 modes × 2 sites).
+## Why not patch yt-dlp
+
+Yt-dlp refuses to accept any issue or patch that has been made with the help of AI, even only brainstorming with it. It is their right, so I just made this small dedicated program instead of submitting a bug report or even a patch to them.
+
+## License
+
+MIT License, 
+AI co-written: don't like, don't use.
